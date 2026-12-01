@@ -7,7 +7,9 @@ echo.
 
 :: Start FastAPI backend
 echo [1/2] Starting FastAPI backend on port 8000...
-start "FinOps-Backend" cmd /c "cd /d %~dp0 && python -m uvicorn backend.api:app --host 0.0.0.0 --port 8000 --reload"
+:: Bind to localhost only — the API has no auth and can execute Azure actions.
+:: To expose on the network, set FINOPS_API_KEY in .env and change host deliberately.
+start "FinOps-Backend" cmd /c "cd /d %~dp0 && python -m uvicorn backend.api:app --host 127.0.0.1 --port 8000 --reload"
 
 :: Wait for backend to be ready
 timeout /t 3 /nobreak > nul

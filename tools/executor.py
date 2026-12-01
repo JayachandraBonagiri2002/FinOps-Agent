@@ -4,6 +4,8 @@ import os
 from datetime import datetime, timedelta
 from dotenv import load_dotenv
 
+from utils import store
+
 load_dotenv()
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.dirname(__file__)), "data")
@@ -11,12 +13,27 @@ LIVE_MODE = bool(os.getenv("AZURE_SUBSCRIPTION_ID"))
 
 
 def load_cost_data():
-    current = pd.read_csv(os.path.join(DATA_DIR, "azure_cost_export.csv"))
-    history = pd.read_csv(os.path.join(DATA_DIR, "azure_cost_history.csv"))
+    current_path = os.path.join(DATA_DIR, "azure_cost_export.csv")
+    history_path = os.path.join(DATA_DIR, "azure_cost_history.csv")
+    if not os.path.exists(current_path) or not os.path.exists(history_path):
+        raise FileNotFoundError(
+            "Demo CSV data not found (data/azure_cost_export.csv). Demo mode requires these files; "
+            "set AZURE_SUBSCRIPTION_ID in .env for live mode instead."
+        )
+    current = pd.read_csv(current_path)
+    history = pd.read_csv(history_path)
     return pd.concat([history, current], ignore_index=True)
 
 
-def execute_tool(tool_name: str, arguments: dict, session_state: dict = None) -> str:
+def execute_tool(tool_name: str, arguments: dict, session_state: dict = None, trusted: bool = False) -> str:
+    """Execute a tool. `trusted=True` may ONLY be passed by server code
+    (the approval endpoint) — never from the LLM path. Untrusted calls get
+    reserved underscore-prefixed keys (e.g. _approved) stripped, so a model
+    can never grant its own approval (defense in depth; the LLM dispatch
+    layer strips them too)."""
+    if not trusted and isinstance(arguments, dict):
+        arguments = {k: v for k, v in arguments.items() if not str(k).startswith("_")}
+
     if LIVE_MODE:
         from tools.azure_live import execute_tool_live
         return execute_tool_live(tool_name, arguments, session_state)
@@ -34,13 +51,29 @@ def execute_tool(tool_name: str, arguments: dict, session_state: dict = None) ->
         "list_resources": _list_resources,
         "get_role_assignments": _get_role_assignments,
         "assign_role": _assign_role,
+        "create_vm_snapshot": _snapshot_live_only,
+        "list_snapshots": _snapshot_live_only,
+        "delete_snapshot": _snapshot_live_only,
+        "query_vm_metrics": _monitoring_live_only,
+        "run_resource_graph_query": _monitoring_live_only,
+        "run_log_query": _monitoring_live_only,
+        "list_logic_apps": _monitoring_live_only,
+        "manage_logicapp_vms": _monitoring_live_only,
+        "get_azure_alerts": _monitoring_live_only,
+        "get_resource_health": _monitoring_live_only,
+        "get_resource_changes": _monitoring_live_only,
+        "generate_utilisation_report": _monitoring_live_only,
+        "get_report_status": _monitoring_live_only,
     }
 
     handler = handlers.get(tool_name)
     if not handler:
         return json.dumps({"error": f"Unknown tool: {tool_name}"})
 
-    return handler(arguments, session_state or {})
+    try:
+        return handler(arguments, session_state or {})
+    except FileNotFoundError as e:
+        return json.dumps({"error": str(e)})
 
 
 def _query_cost_data(args: dict, state: dict) -> str:
@@ -394,15 +427,14 @@ def _get_cost_trend(args: dict, state: dict) -> str:
     })
 
 
-EXECUTED_ACTIONS = []
-PENDING_APPROVALS = []
+# Approvals and executed actions are persisted in utils/store.py (SQLite)
 
 
 def _execute_remediation(args: dict, state: dict) -> str:
     name = args["resource_name"]
     action = args["action"]
-    requires_approval = args.get("requires_approval", False)
     params = args.get("parameters", {})
+    approved_by_human = args.get("_approved") is True
 
     resource = RESOURCE_DB.get(name)
     if not resource:
@@ -414,48 +446,44 @@ def _execute_remediation(args: dict, state: dict) -> str:
         "resize_vm": f"az vm resize -g rg-dev-westindia -n {name} --size {params.get('new_size', 'Standard_D2s_v3')}",
         "deallocate_vm": f"az vm deallocate -g rg-dev-westindia -n {name}",
         "delete_disk": f"az disk delete -g rg-dev-westindia -n {name} --yes",
+        "restart_vm": f"az vm restart -g rg-dev-westindia -n {name}",
+        "start_vm": f"az vm start -g rg-dev-westindia -n {name}",
+        "redeploy_vm": f"az vm redeploy -g rg-dev-westindia -n {name}",
         "snapshot_and_delete": f"az snapshot create -g rg-dev-westindia -n {params.get('snapshot_name', name + '-snap')} --source {name} && az disk delete -g rg-dev-westindia -n {name} --yes",
         "delete_resource": f"az resource delete -n {name} -g rg-dev-westindia",
     }
 
     safe_actions = {"schedule_auto_shutdown", "add_tags"}
 
-    if requires_approval and action not in safe_actions:
-        approval_record = {
-            "id": f"approval-{len(PENDING_APPROVALS)+1}",
-            "resource_name": name,
-            "action": action,
-            "az_command": az_commands.get(action, "N/A"),
-            "parameters": params,
-            "risk_level": "high" if action in ("delete_disk", "delete_resource") else "medium",
-            "status": "pending_approval",
-            "requested_at": datetime.now().isoformat(),
-        }
-        PENDING_APPROVALS.append(approval_record)
+    # SERVER-SIDE POLICY: destructive actions always queue for approval,
+    # regardless of the requires_approval flag the LLM passes.
+    if action not in safe_actions and not approved_by_human:
+        risk = "high" if action in ("delete_disk", "delete_resource", "snapshot_and_delete") else "medium"
+        approval_id = store.add_approval(
+            tool="execute_remediation",
+            action=action,
+            resource_name=name,
+            arguments={"resource_name": name, "action": action, "parameters": params},
+            risk_level=risk,
+            reason=str(args.get("reason") or "")[:200] or None,
+        )
         return json.dumps({
             "status": "pending_approval",
             "message": f"Action '{action}' on {name} requires human approval before execution.",
-            "approval_id": approval_record["id"],
+            "approval_id": approval_id,
             "az_command": az_commands.get(action),
-            "risk_level": approval_record["risk_level"],
+            "risk_level": risk,
         })
 
-    exec_record = {
-        "resource_name": name,
-        "action": action,
-        "az_command": az_commands.get(action, "N/A"),
-        "status": "executed_successfully",
-        "executed_at": datetime.now().isoformat(),
-        "result": f"Successfully applied {action} on {name}",
-    }
-    EXECUTED_ACTIONS.append(exec_record)
+    result_msg = f"Successfully applied {action} on {name} (demo mode — simulated)"
+    store.add_executed_action(name, action, result_msg)
 
     return json.dumps({
         "status": "executed_successfully",
         "resource_name": name,
         "action": action,
         "az_command": az_commands.get(action),
-        "result": exec_record["result"],
+        "result": result_msg,
         "rollback_command": _get_rollback(action, name, params),
     })
 
@@ -500,8 +528,8 @@ def _generate_savings_report(args: dict, state: dict) -> str:
         "savings_opportunities": savings_opportunities,
         "total_monthly_savings_inr": total_monthly,
         "total_annual_savings_inr": total_monthly * 12,
-        "actions_executed": len(EXECUTED_ACTIONS),
-        "actions_pending_approval": len(PENDING_APPROVALS),
+        "actions_executed": store.count_executed(),
+        "actions_pending_approval": store.count_pending(),
         "executive_summary": f"Identified ₹{total_monthly:,.0f}/month (₹{total_monthly*12:,.0f}/year) in optimization opportunities. {non_prod_weekly/total_weekly*100:.0f}% of current spend is non-production. Immediate actions (auto-shutdown, tagging) can save ₹{savings_opportunities[0]['monthly_savings_inr']:,.0f}/month with zero risk.",
         "recommendations": [
             "Implement auto-shutdown for all Dev/Staging VMs (8PM-8AM IST weekdays, full weekends)",
@@ -515,10 +543,11 @@ def _generate_savings_report(args: dict, state: dict) -> str:
 
 
 def _list_pending_approvals(args: dict, state: dict) -> str:
+    approvals = store.list_pending_approvals()
     return json.dumps({
-        "pending_count": len(PENDING_APPROVALS),
-        "approvals": PENDING_APPROVALS,
-    })
+        "pending_count": len(approvals),
+        "approvals": approvals,
+    }, default=str)
 
 
 def _get_optimization_recommendations(args: dict, state: dict) -> str:
@@ -706,6 +735,20 @@ def _get_role_assignments(args: dict, state: dict) -> str:
     return json.dumps({
         "note": "get_role_assignments is only available in live mode (AZURE_SUBSCRIPTION_ID set in .env). In demo mode, role assignment queries cannot be processed.",
         "hint": "Set AZURE_SUBSCRIPTION_ID in your .env file and ensure azure-mgmt-authorization package is installed to enable role assignment queries.",
+    })
+
+
+def _snapshot_live_only(args: dict, state: dict) -> str:
+    """Demo mode: snapshot tools require a live Azure connection."""
+    return json.dumps({
+        "note": "Snapshot tools (create_vm_snapshot, list_snapshots, delete_snapshot) are only available in live mode (AZURE_SUBSCRIPTION_ID set in .env).",
+    })
+
+
+def _monitoring_live_only(args: dict, state: dict) -> str:
+    """Demo mode: monitoring/KQL tools require a live Azure connection."""
+    return json.dumps({
+        "note": "Monitoring tools (query_vm_metrics, run_resource_graph_query, run_log_query) are only available in live mode (AZURE_SUBSCRIPTION_ID set in .env).",
     })
 
 

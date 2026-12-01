@@ -1,0 +1,112 @@
+# Utilisation Report template — ABB PROD & STAGE
+# Adding a client or tier = edit this file only (no code change).
+#
+# MANDATED (not configurable — the loader rejects attempts to change them):
+#   CPU = Maximum @ 5 min | Disks = Maximum @ 5 min | Memory = Minimum @ 5 min
+#
+# VM SELECTION: EXPLICIT SERVER LISTS (no Azure tags). Each environment lists
+# its servers per tier under environments.<ENV>.vms — maintained by the team.
+# >>> The names below are PLACEHOLDERS (a few sampled from the reference
+# report's legends) — replace with your full PROD and non-PROD lists. <<<
+
+schema_version: 1
+client: ABB
+title: "PROD & STAGE ALERTS"
+granularity_minutes: 5
+
+# bandwidth | iops — both platform metric pairs match the reference charts'
+# bursty-% look. FLAGGED: confirm against the portal in the acceptance month.
+disk_metric_family: bandwidth
+
+# FLAGGED: the NIC metrics (BytesSentRate/BytesReceivedRate) support ONLY the
+# Total aggregation in the Metrics API — the spec's assumed Max is not offered.
+network_aggregation: Total
+
+# FLAGGED defaults inferred from the reference screenshots:
+#   Used capacity legend literally reads "(Avg)"; the metric emits PT1H+ only.
+storage_aggregations:
+  used_capacity: Average
+  ingress: Maximum
+  egress: Maximum
+
+tiers:
+  - key: windchill
+    display: Windchill
+  - key: cad_worker
+    display: CAD Worker
+  - key: office_worker
+    display: Office Worker
+  - key: ms_sql
+    display: MS SQL
+
+environments:
+  PROD:
+    heading: "PROD Servers"
+    include_network: true
+    vms:                       # <<< SET: your PROD servers per tier
+      windchill: [xc-s-zl05409, xc-s-zl05410, xc-s-zl05411]
+      cad_worker: []           # <<< SET
+      office_worker: []        # <<< SET
+      ms_sql: []               # <<< SET
+  QA:
+    heading: "QA Servers"
+    include_network: false
+    vms:                       # <<< SET: your QA/Stage servers per tier
+      windchill: []            # <<< SET
+      cad_worker: []           # <<< SET
+      office_worker: []        # <<< SET
+      ms_sql: []               # <<< SET
+
+# Chart titles — defaults reproduce the reference document exactly
+# (including its stylistic inconsistencies; typos in account names fixed).
+titles:
+  PROD.windchill.memory: "Windchill AVAILABLE MEMORY BYTES PROD"
+  PROD.cad_worker.memory: "CAD Worker AVAILABLE MEMORY BYTES PROD"
+  PROD.office_worker.memory: "Office Worker AVAILABLE MEMORY BYTES PROD"
+  PROD.ms_sql.memory: "MS SQL AVAILABLE MEMORY BYTES PROD"
+  PROD.windchill.cpu: "Windchill VMs of PROD CPU Utilization"
+  PROD.cad_worker.cpu: "CAD Worker VMs of PROD CPU Utilization"
+  PROD.office_worker.cpu: "Office Worker VMs of PROD CPU Utilization"
+  PROD.ms_sql.cpu: "MS SQL, VMs of PROD CPU Utilization"
+  PROD.windchill.disk_app: "Windchill Production Disk APP Volume PROD"
+  PROD.cad_worker.disk_app: "CAD Worker Production Disk APP Volume PROD"
+  PROD.office_worker.disk_app: "Office Worker Production Disk APP Volume PROD"
+  PROD.ms_sql.disk_app: "MS SQL Production Disk APP Volume PROD"
+  PROD.windchill.disk_root: "Windchill Production Disk Root Volume (In Linux servers this is the system disk)"
+  PROD.cad_worker.disk_root: "CAD Worker Production Disk Root Volume"
+  PROD.office_worker.disk_root: "Office Worker Production Disk Root Volume"
+  PROD.ms_sql.disk_root: "MS SQL, Production Disk Root Volume"
+  PROD.windchill.network: "Windchill VMs of PROD Bytes Sent/Received Network Utilization"
+  PROD.cad_worker.network: "CAD Worker VMs of PROD Bytes Sent/Received Network Utilization"
+  PROD.office_worker.network: "Office Worker Production Bytes Sent/Received Network Utilization"
+  PROD.ms_sql.network: "MS SQL, Production Bytes Sent/Received Network Utilization"
+  QA.windchill.memory: "Windchill AVAILABLE MEMORY BYTES QA"
+  QA.cad_worker.memory: "CAD Worker AVAILABLE MEMORY BYTES QA"
+  QA.office_worker.memory: "Office Worker AVAILABLE MEMORY BYTES QA"
+  QA.ms_sql.memory: "MS SQL AVAILABLE MEMORY BYTES QA"
+  QA.windchill.cpu: "Windchill VMs of QA CPU Utilization"
+  QA.cad_worker.cpu: "CAD Worker VMs of QA CPU Utilization"
+  QA.office_worker.cpu: "Office Worker VMs of QA CPU Utilization"
+  QA.ms_sql.cpu: "MS SQL, VMs of QA CPU Utilization"
+  QA.windchill.disk_app: "Windchill QA Disk APP Volume QA"
+  QA.cad_worker.disk_app: "CAD Worker QA Disk APP Volume"
+  QA.office_worker.disk_app: "Office Worker QA Disk APP Volume QA"
+  QA.ms_sql.disk_app: "MS SQL QA Disk APP Volume QA"
+  QA.windchill.disk_root: "Windchill QA Disk Root Volume (In Linux servers this is the system disk)"
+  QA.cad_worker.disk_root: "CAD Worker QA Disk Root Volume"
+  QA.office_worker.disk_root: "Office Worker QA Disk Root Volume"
+  QA.ms_sql.disk_root: "MS SQL, QA Disk Root Volume"
+
+# Storage accounts in report order (titles are generated:
+# "<section> Used capacity for <name>" / "Ingress for" / "Egress for")
+storage_accounts:
+  - name: wenpprodst01
+    section: "Prod Blob Storage"
+  - name: wenpprodst02
+    section: "Prod Blob Storage"
+  - name: wensstagest01
+    section: "Non-Prod Blob Storage"
+  - name: wensstagest02
+    section: "Non-Prod Storage"
+
+alerts_top: 100

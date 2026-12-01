@@ -3,6 +3,14 @@
 venv/
 .venv/
 
+# Local persistent state (approvals/audit DB) + backups + logs
+# finops.db-* covers the SQLite WAL/SHM sidecars (finops.db-wal, finops.db-shm)
+# — they contain live DB pages including session token material
+finops.db
+finops.db-*
+backups/
+logs/
+
 # Python
 __pycache__/
 *.pyc
@@ -30,3 +38,6 @@ frontend/dist/
 
 # BMAD
 bmad/agent-overrides/
+
+# Generated utilisation reports (contain infra topology)
+reports/

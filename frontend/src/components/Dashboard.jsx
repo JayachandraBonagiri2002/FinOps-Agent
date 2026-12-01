@@ -1,14 +1,18 @@
 import { useState, useEffect, useCallback, useMemo } from 'react'
 import ReactECharts from 'echarts-for-react'
 import {
-  TrendingUp, IndianRupee, Server,
-  PiggyBank, RefreshCw, AlertCircle, ArrowUpRight, ArrowDownRight
+  TrendingUp, IndianRupee, Server, PiggyBank,
+  RefreshCw, AlertCircle, ArrowUpRight, ArrowDownRight, History,
 } from 'lucide-react'
 import clsx from 'clsx'
+import { Button, Card, Skeleton, EmptyState } from './ui'
+import { apiFetch } from '../lib/api'
 
-// --- Utilities ---
+/* ---------------------------------------------------------------- Utils */
+
 function fmt(val) {
   if (val == null || isNaN(val)) return '₹0'
+  if (val >= 10000000) return `₹${(val / 10000000).toFixed(1)}Cr`
   if (val >= 100000) return `₹${(val / 100000).toFixed(1)}L`
   if (val >= 1000) return `₹${(val / 1000).toFixed(1)}K`
   return `₹${Math.round(val)}`
@@ -20,95 +24,220 @@ function fmtDate(str) {
   return d.toLocaleDateString('en-IN', { day: 'numeric', month: 'short' })
 }
 
-// --- ECharts Dark Theme ---
-const ECHARTS_THEME = {
-  backgroundColor: 'transparent',
-  textStyle: { color: '#a1a1aa', fontFamily: "'Inter', sans-serif" },
-  title: { textStyle: { color: '#f4f4f5' } },
+/* ------------------------------------------------------------- Chart kit
+   Categorical slots are CVD-validated for the dark surface (#121214) with
+   the dataviz six-check validator — do not reorder or swap them casually.
+   Single-series charts use the product accent; identity charts use SLOTS. */
+const ACCENT = '#60a5fa'
+const CAT_SLOTS = ['#3987e5', '#d95926', '#199e70', '#c98500', '#d55181']
+const OTHER_GRAY = '#52525b'
+
+const GRID_LINE = { lineStyle: { color: '#27272a', width: 1, type: 'solid' } } // solid hairline, never dashed
+const AXIS_LABEL = { color: '#71717a', fontSize: 10 }
+const TOOLTIP_BASE = {
+  backgroundColor: '#1c1c1f',
+  borderColor: '#3f3f46',
+  textStyle: { color: '#f4f4f5', fontSize: 12 },
+  padding: [8, 12],
 }
+const tooltipHtml = (name, value, extra = '') =>
+  `<div style="font-size:11px;color:#71717a">${name}</div>` +
+  `<div style="font-size:14px;font-weight:600;color:#f4f4f5;margin-top:2px">${value}${extra}</div>`
 
-const COLORS = ['#60a5fa', '#34d399', '#fbbf24', '#f87171', '#a78bfa', '#38bdf8', '#4ade80', '#fb923c']
+/* ---------------------------------------------------------- Stat tile */
 
-// --- KPI Card ---
-function KPICard({ title, value, change, icon: Icon, accent, subtitle }) {
+function StatTile({ title, value, change, icon: Icon, accent, subtitle }) {
   const up = change > 0
   return (
-    <div className="bg-surface-1 border border-border-subtle rounded-xl p-4 flex flex-col justify-between min-h-[120px] hover:border-border transition-colors group">
+    <Card className="p-4 flex flex-col justify-between min-h-[116px] hover:border-border transition-colors duration-[var(--duration-fast)]">
       <div className="flex items-center justify-between">
-        <div className={clsx("w-10 h-10 rounded-lg flex items-center justify-center transition-transform group-hover:scale-105", accent)}>
-          <Icon size={19} />
+        <div className={clsx('w-9 h-9 rounded-[var(--radius-md)] flex items-center justify-center', accent)}>
+          <Icon size={17} aria-hidden />
         </div>
         {change != null && change !== 0 && (
           <span className={clsx(
-            "flex items-center gap-0.5 text-[11px] font-semibold px-2 py-0.5 rounded-md",
-            up ? "bg-danger/10 text-danger" : "bg-success/10 text-success"
+            'flex items-center gap-0.5 text-[11px] font-semibold px-2 py-0.5 rounded-full',
+            up ? 'bg-danger/10 text-danger' : 'bg-success/10 text-success',
           )}>
-            {up ? <ArrowUpRight size={11} /> : <ArrowDownRight size={11} />}
+            {up ? <ArrowUpRight size={11} aria-hidden /> : <ArrowDownRight size={11} aria-hidden />}
             {Math.abs(change).toFixed(1)}%
+            <span className="sr-only">{up ? 'increase' : 'decrease'} vs previous week</span>
           </span>
         )}
       </div>
       <div className="mt-3">
-        <p className="text-2xl font-bold text-text-primary tracking-tight leading-none">{value}</p>
+        <p className="text-2xl font-semibold text-text-primary tracking-tight leading-none">{value}</p>
         <p className="text-[11px] text-text-muted mt-1.5">{title}</p>
         {subtitle && <p className="text-[10px] text-text-muted/70 mt-0.5">{subtitle}</p>}
       </div>
-    </div>
+    </Card>
   )
 }
 
-// --- Chart Panel Wrapper ---
-function ChartPanel({ title, children, className }) {
+/* ------------------------------------------------------- Chart wrapper */
+
+function ChartPanel({ title, children, className, right }) {
   return (
-    <div className={clsx("bg-surface-1 border border-border-subtle rounded-xl p-5", className)}>
-      <h3 className="text-xs font-semibold text-text-primary mb-1 tracking-wide uppercase opacity-70">{title}</h3>
+    <Card className={clsx('p-5', className)}>
+      <div className="flex items-center justify-between mb-3">
+        <h3 className="text-[11px] font-semibold text-text-secondary tracking-wide uppercase">{title}</h3>
+        {right}
+      </div>
       {children}
+    </Card>
+  )
+}
+
+function NoData({ height = 280 }) {
+  return (
+    <div style={{ height }} className="flex items-center justify-center text-text-muted text-xs">
+      No data for this period
     </div>
   )
 }
 
-// --- Loading Skeleton ---
-function Skeleton() {
+/* ------------------------------------------- Segmented bar (services)
+   Tall segmented bar: one whole split into <= 6 parts. Labels print inside
+   blocks only where they fit; a legend carries the names; every part is
+   reachable via its accessible name and a native tooltip. */
+function SegmentedBar({ items }) {
+  const { parts, total } = useMemo(() => {
+    const sorted = [...items].sort((a, b) => b.cost - a.cost)
+    const top = sorted.slice(0, 5)
+    const rest = sorted.slice(5)
+    const otherTotal = rest.reduce((s, r) => s + r.cost, 0)
+    const list = top.map((item, i) => ({ name: item.environment, value: item.cost, color: CAT_SLOTS[i] }))
+    if (otherTotal > 0) list.push({ name: `Other (${rest.length})`, value: otherTotal, color: OTHER_GRAY })
+    return { parts: list, total: list.reduce((s, p) => s + p.value, 0) }
+  }, [items])
+
+  if (!total) return <NoData height={160} />
+
   return (
-    <div className="p-5 space-y-5">
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-4">
+    <div>
+      <div
+        role="img"
+        aria-label={`Cost split by service: ${parts.map(p => `${p.name} ${fmt(p.value)} (${Math.round((p.value / total) * 100)}%)`).join(', ')}`}
+        className="flex w-full h-7 rounded-[var(--radius-sm)] overflow-hidden"
+        style={{ gap: 2 }}
+      >
+        {parts.map((p) => {
+          const pctNum = (p.value / total) * 100
+          const pct = `${Math.round(pctNum)}%`
+          return (
+            <div
+              key={p.name}
+              title={`${p.name} — ${fmt(p.value)} (${pct})`}
+              style={{ width: `${pctNum}%`, background: p.color, minWidth: 3 }}
+              className="h-full rounded-[4px] flex items-center transition-opacity duration-[var(--duration-fast)] hover:opacity-85"
+            >
+              {pctNum >= 9 && (
+                <span className="text-[10px] font-semibold pl-1.5 text-white/95 whitespace-nowrap">{pct}</span>
+              )}
+            </div>
+          )
+        })}
+      </div>
+
+      {/* Legend: names in block order; the colored swatch carries identity */}
+      <ul className="mt-4 space-y-2 list-none">
+        {parts.map((p) => (
+          <li key={p.name} className="flex items-center gap-2 text-xs">
+            <span aria-hidden className="w-2.5 h-2.5 rounded-[3px] shrink-0" style={{ background: p.color }} />
+            <span className="text-text-secondary truncate flex-1" title={p.name}>{p.name}</span>
+            <span className="text-text-primary font-medium tnum">{fmt(p.value)}</span>
+            <span className="text-text-muted tnum w-10 text-right">{Math.round((p.value / total) * 100)}%</span>
+          </li>
+        ))}
+      </ul>
+    </div>
+  )
+}
+
+/* ------------------------------------------------- Savings meter card */
+
+function SavingsMeter({ savings, projection }) {
+  const pct = projection > 0 ? Math.min((savings / projection) * 100, 100) : 0
+  return (
+    <div className="flex flex-col justify-center h-full py-2">
+      <p className="text-3xl font-semibold text-text-primary tracking-tight">{fmt(savings)}</p>
+      <p className="text-[11px] text-text-muted mt-1">estimated saveable per month</p>
+
+      <div
+        role="meter"
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={Math.round(pct)}
+        aria-label={`Savings potential: ${Math.round(pct)} percent of projected monthly spend`}
+        className="mt-5 h-2.5 w-full rounded-full bg-success/15"
+      >
+        <div
+          className="h-full rounded-full bg-success transition-[width] duration-[var(--duration-slow)] ease-[var(--ease-out-quart)]"
+          style={{ width: `${pct}%` }}
+        />
+      </div>
+      <div className="flex justify-between mt-2 text-[10px] text-text-muted">
+        <span className="tnum">{Math.round(pct)}% of projected spend</span>
+        <span className="tnum">of {fmt(projection)}</span>
+      </div>
+    </div>
+  )
+}
+
+/* ----------------------------------------------------------- Skeleton */
+
+function DashboardSkeleton() {
+  return (
+    <div className="p-4 sm:p-5 lg:p-6 space-y-5 w-full max-w-[1600px] mx-auto" aria-busy="true" aria-label="Loading dashboard">
+      <div className="flex items-center justify-between">
+        <div>
+          <Skeleton className="h-6 w-44 mb-2" />
+          <Skeleton className="h-3 w-56" />
+        </div>
+        <Skeleton className="h-10 w-24" />
+      </div>
+      <div className="grid grid-cols-1 min-[480px]:grid-cols-2 xl:grid-cols-4 gap-3 xl:gap-4">
         {[...Array(4)].map((_, i) => (
-          <div key={i} className="bg-surface-1 border border-border-subtle rounded-xl p-4 h-[120px]">
-            <div className="w-10 h-10 rounded-lg animate-shimmer mb-3" />
-            <div className="h-7 w-24 rounded animate-shimmer mb-1" />
-            <div className="h-3 w-16 rounded animate-shimmer" />
-          </div>
+          <Card key={i} className="p-4 h-[116px]">
+            <Skeleton className="w-9 h-9 rounded-[var(--radius-md)] mb-4" />
+            <Skeleton className="h-6 w-24 mb-2" />
+            <Skeleton className="h-3 w-16" />
+          </Card>
         ))}
       </div>
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <div className="xl:col-span-2 bg-surface-1 border border-border-subtle rounded-xl p-5 h-80">
-          <div className="h-4 w-40 rounded animate-shimmer mb-4" />
-          <div className="h-60 w-full rounded-lg animate-shimmer" />
-        </div>
-        <div className="bg-surface-1 border border-border-subtle rounded-xl p-5 h-80">
-          <div className="h-4 w-28 rounded animate-shimmer mb-4" />
-          <div className="h-60 w-full rounded-lg animate-shimmer" />
-        </div>
+        <Card className="xl:col-span-2 p-5 h-[340px]">
+          <Skeleton className="h-3.5 w-36 mb-4" />
+          <Skeleton className="h-[260px] w-full rounded-[var(--radius-md)]" />
+        </Card>
+        <Card className="p-5 h-[340px]">
+          <Skeleton className="h-3.5 w-28 mb-4" />
+          <Skeleton className="h-7 w-full rounded-[var(--radius-sm)] mb-4" />
+          {[...Array(5)].map((_, i) => <Skeleton key={i} className="h-3.5 w-full mb-2.5" />)}
+        </Card>
       </div>
     </div>
   )
 }
 
-// --- Main Dashboard ---
-export default function Dashboard() {
+/* --------------------------------------------------------------- Main */
+
+export default function Dashboard({ active = true }) {
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState(null)
   const [refreshing, setRefreshing] = useState(false)
 
-  const fetchData = useCallback(async (isRefresh = false) => {
-    if (isRefresh) setRefreshing(true)
-    else setLoading(true)
-    setError(null)
+  // load() performs no synchronous setState — all updates land after the await
+  const load = useCallback(async () => {
     try {
-      const res = await fetch('/api/dashboard')
-      if (!res.ok) throw new Error(`HTTP ${res.status}`)
+      const res = await apiFetch('/api/dashboard')
+      if (!res.ok) {
+        const body = await res.json().catch(() => ({}))
+        throw new Error(body.detail || `The server returned ${res.status}`)
+      }
       setData(await res.json())
+      setError(null)
     } catch (e) {
       setError(e.message)
     } finally {
@@ -117,131 +246,87 @@ export default function Dashboard() {
     }
   }, [])
 
-  useEffect(() => { fetchData() }, [fetchData])
+  const refresh = useCallback(() => { setRefreshing(true); setError(null); load() }, [load])
+  const retry = useCallback(() => { setLoading(true); setError(null); load() }, [load])
 
-  // --- Chart Options (memoized) ---
+  // Fetch-on-mount + genuine 2-minute auto-refresh (the header promises it).
+  // Polling only runs while the dashboard view is actually visible — the
+  // component stays mounted when hidden (view keep-alive) and this project
+  // has an Azure 429 history.
+  useEffect(() => {
+    if (!active) return
+    // eslint-disable-next-line react-hooks/set-state-in-effect
+    load()
+    const interval = setInterval(load, 120000)
+    return () => clearInterval(interval)
+  }, [load, active])
+
+  const dailyTrend = data?.daily_trend
+  const byResource = data?.by_resource
+
+  /* Trend: single series — 2px line, 10% area wash, solid hairline grid */
   const trendOption = useMemo(() => {
-    if (!data?.daily_trend?.length) return null
-    const dates = data.daily_trend.map(d => fmtDate(d.date))
-    const costs = data.daily_trend.map(d => d.cost)
+    if (!dailyTrend?.length) return null
     return {
-      ...ECHARTS_THEME,
+      backgroundColor: 'transparent',
+      textStyle: { color: '#a1a1aa', fontFamily: "'Inter', sans-serif" },
       tooltip: {
         trigger: 'axis',
-        backgroundColor: '#1c1c1f',
-        borderColor: '#3f3f46',
-        textStyle: { color: '#f4f4f5', fontSize: 12 },
-        formatter: (params) => {
-          const p = params[0]
-          return `<div style="font-size:11px;color:#71717a">${p.name}</div><div style="font-size:14px;font-weight:600;color:#f4f4f5;margin-top:2px">${fmt(p.value)}</div>`
-        },
+        ...TOOLTIP_BASE,
+        axisPointer: { lineStyle: { color: '#3f3f46' } },
+        formatter: (params) => tooltipHtml(params[0].name, fmt(params[0].value)),
       },
-      grid: { top: 20, right: 16, bottom: 28, left: 50 },
+      grid: { top: 16, right: 12, bottom: 32, left: 54 },
       xAxis: {
         type: 'category',
-        data: dates,
-        axisLine: { lineStyle: { color: '#27272a' } },
+        data: dailyTrend.map(d => fmtDate(d.date)),
+        axisLine: GRID_LINE,
         axisTick: { show: false },
-        axisLabel: { color: '#71717a', fontSize: 10, interval: 'auto' },
+        axisLabel: { ...AXIS_LABEL, interval: 'auto' },
       },
       yAxis: {
         type: 'value',
         axisLine: { show: false },
         axisTick: { show: false },
-        splitLine: { lineStyle: { color: '#27272a', type: 'dashed' } },
-        axisLabel: { color: '#71717a', fontSize: 10, formatter: (v) => fmt(v) },
+        splitLine: GRID_LINE,
+        axisLabel: { ...AXIS_LABEL, formatter: (v) => fmt(v) },
       },
       series: [{
+        name: 'Daily cost',
         type: 'line',
-        data: costs,
-        smooth: true,
-        symbol: 'circle',
-        symbolSize: 4,
+        data: dailyTrend.map(d => d.cost),
+        smooth: 0.3,
         showSymbol: false,
-        lineStyle: { width: 2.5, color: '#60a5fa' },
-        itemStyle: { color: '#60a5fa' },
-        areaStyle: {
-          color: {
-            type: 'linear', x: 0, y: 0, x2: 0, y2: 1,
-            colorStops: [
-              { offset: 0, color: 'rgba(96,165,250,0.3)' },
-              { offset: 1, color: 'rgba(96,165,250,0.02)' },
-            ],
-          },
-        },
-        emphasis: { itemStyle: { borderWidth: 2, borderColor: '#fff' } },
+        symbolSize: 8,
+        lineStyle: { width: 2, color: ACCENT, cap: 'round', join: 'round' },
+        itemStyle: { color: ACCENT, borderColor: '#121214', borderWidth: 2 },
+        areaStyle: { color: ACCENT, opacity: 0.1 },
       }],
-      animationDuration: 1000,
+      animationDuration: 400,
       animationEasing: 'cubicOut',
     }
-  }, [data?.daily_trend])
+  }, [dailyTrend])
 
-  const pieOption = useMemo(() => {
-    if (!data?.by_environment?.length) return null
-    return {
-      ...ECHARTS_THEME,
-      tooltip: {
-        trigger: 'item',
-        backgroundColor: '#1c1c1f',
-        borderColor: '#3f3f46',
-        textStyle: { color: '#f4f4f5', fontSize: 12 },
-        formatter: (p) => `<div style="font-size:11px;color:#71717a">${p.name}</div><div style="font-size:14px;font-weight:600;color:#f4f4f5;margin-top:2px">${fmt(p.value)} <span style="color:#71717a;font-size:11px">(${p.percent}%)</span></div>`,
-      },
-      legend: {
-        orient: 'vertical',
-        right: 8,
-        top: 'center',
-        itemWidth: 8,
-        itemHeight: 8,
-        itemGap: 10,
-        textStyle: { color: '#a1a1aa', fontSize: 10 },
-        formatter: (name) => name.length > 14 ? name.slice(0, 14) + '…' : name,
-      },
-      series: [{
-        type: 'pie',
-        radius: ['45%', '75%'],
-        center: ['35%', '50%'],
-        avoidLabelOverlap: true,
-        itemStyle: { borderRadius: 4, borderColor: '#121214', borderWidth: 2 },
-        label: { show: false },
-        emphasis: {
-          itemStyle: { shadowBlur: 20, shadowColor: 'rgba(96,165,250,0.3)' },
-          label: { show: true, fontSize: 12, fontWeight: 600, color: '#f4f4f5' },
-        },
-        data: data.by_environment.map((item, i) => ({
-          name: item.environment,
-          value: item.cost,
-          itemStyle: { color: COLORS[i % COLORS.length] },
-        })),
-      }],
-      animationDuration: 800,
-      animationEasing: 'cubicOut',
-    }
-  }, [data?.by_environment])
-
+  /* Ranked horizontal bars: one hue, <=24px, 4px rounded data-end */
   const barOption = useMemo(() => {
-    if (!data?.by_resource?.length) return null
-    const resources = data.by_resource.slice(0, 10).reverse()
+    if (!byResource?.length) return null
+    const resources = byResource.slice(0, 10).reverse()
     return {
-      ...ECHARTS_THEME,
+      backgroundColor: 'transparent',
+      textStyle: { color: '#a1a1aa', fontFamily: "'Inter', sans-serif" },
       tooltip: {
         trigger: 'axis',
-        axisPointer: { type: 'shadow' },
-        backgroundColor: '#1c1c1f',
-        borderColor: '#3f3f46',
-        textStyle: { color: '#f4f4f5', fontSize: 12 },
-        formatter: (params) => {
-          const p = params[0]
-          return `<div style="font-size:11px;color:#71717a">${p.name}</div><div style="font-size:14px;font-weight:600;color:#f4f4f5;margin-top:2px">${fmt(p.value)}</div>`
-        },
+        axisPointer: { type: 'shadow', shadowStyle: { color: 'rgba(96,165,250,0.06)' } },
+        ...TOOLTIP_BASE,
+        formatter: (params) => tooltipHtml(params[0].name, fmt(params[0].value)),
       },
-      grid: { top: 8, right: 16, bottom: 8, left: 110 },
+      grid: { top: 4, right: 16, bottom: 26, left: 112 },
       xAxis: {
         type: 'value',
         axisLine: { show: false },
         axisTick: { show: false },
-        splitLine: { lineStyle: { color: '#27272a', type: 'dashed' } },
-        axisLabel: { color: '#71717a', fontSize: 10, formatter: (v) => fmt(v) },
+        splitLine: GRID_LINE,
+        axisLabel: { ...AXIS_LABEL, formatter: (v) => fmt(v) },
       },
       yAxis: {
         type: 'category',
@@ -249,80 +334,35 @@ export default function Dashboard() {
         axisLine: { show: false },
         axisTick: { show: false },
         axisLabel: {
-          color: '#a1a1aa', fontSize: 10, width: 100, overflow: 'truncate',
-          formatter: (v) => v.length > 16 ? v.slice(0, 16) + '…' : v,
+          color: '#a1a1aa', fontSize: 10, width: 104, overflow: 'truncate',
         },
       },
       series: [{
+        name: 'Cost (7 days)',
         type: 'bar',
-        data: resources.map((r, i) => ({
-          value: r.cost,
-          itemStyle: {
-            color: {
-              type: 'linear', x: 0, y: 0, x2: 1, y2: 0,
-              colorStops: [
-                { offset: 0, color: 'rgba(96,165,250,0.8)' },
-                { offset: 1, color: 'rgba(96,165,250,0.3)' },
-              ],
-            },
-            borderRadius: [0, 4, 4, 0],
-          },
-        })),
-        barWidth: 16,
-        emphasis: { itemStyle: { color: '#60a5fa' } },
+        data: resources.map(r => r.cost),
+        itemStyle: { color: ACCENT, borderRadius: [0, 4, 4, 0], opacity: 0.85 },
+        emphasis: { itemStyle: { opacity: 1 } },
+        barWidth: 14,
+        barCategoryGap: '40%',
       }],
-      animationDuration: 800,
+      animationDuration: 400,
       animationEasing: 'cubicOut',
     }
-  }, [data?.by_resource])
+  }, [byResource])
 
-  const gaugeOption = useMemo(() => {
-    if (!data?.kpis) return null
-    const savings = data.kpis.potential_savings || 0
-    const monthly = data.kpis.monthly_projection || 1
-    const pct = Math.min((savings / monthly) * 100, 100)
-    return {
-      ...ECHARTS_THEME,
-      series: [{
-        type: 'gauge',
-        startAngle: 220,
-        endAngle: -40,
-        min: 0,
-        max: 100,
-        radius: '90%',
-        progress: { show: true, width: 14, roundCap: true, itemStyle: { color: '#34d399' } },
-        pointer: { show: false },
-        axisLine: { lineStyle: { width: 14, color: [[1, '#27272a']] } },
-        axisTick: { show: false },
-        splitLine: { show: false },
-        axisLabel: { show: false },
-        title: { show: true, offsetCenter: [0, '70%'], fontSize: 11, color: '#71717a' },
-        detail: {
-          valueAnimation: true, offsetCenter: [0, '10%'],
-          fontSize: 22, fontWeight: 700, color: '#34d399',
-          formatter: (v) => `${v.toFixed(0)}%`,
-        },
-        data: [{ value: pct, name: 'Savings Potential' }],
-      }],
-      animationDuration: 1200,
-      animationEasing: 'cubicOut',
-    }
-  }, [data?.kpis])
+  if (loading) return <DashboardSkeleton />
 
-  // --- Render ---
-  if (loading) return <Skeleton />
-
-  if (error) {
+  if (error && !data) {
     return (
       <div className="h-full flex items-center justify-center p-6">
-        <div className="text-center">
-          <AlertCircle size={36} className="text-danger mx-auto mb-3" />
-          <p className="text-sm text-text-secondary mb-2">Failed to load dashboard</p>
-          <p className="text-xs text-text-muted mb-4">{error}</p>
-          <button onClick={() => fetchData()} className="px-4 py-2 rounded-lg bg-accent text-white text-sm hover:bg-accent-muted transition">
-            Retry
-          </button>
-        </div>
+        <EmptyState
+          icon={AlertCircle}
+          tone="danger"
+          title="Couldn't load the dashboard"
+          description={error}
+          action={<Button variant="primary" icon={RefreshCw} onClick={retry}>Try again</Button>}
+        />
       </div>
     )
   }
@@ -332,101 +372,108 @@ export default function Dashboard() {
   const { kpis, comparison } = data
 
   return (
-    <div className="p-4 sm:p-5 lg:p-6 xl:p-8 space-y-5 w-full">
+    <div
+      className={clsx(
+        'p-4 sm:p-5 lg:p-6 space-y-4 lg:space-y-5 w-full max-w-[1600px] mx-auto',
+        'transition-opacity duration-[var(--duration-base)]',
+        refreshing && 'opacity-60 pointer-events-none',
+      )}
+    >
       {/* Header */}
-      <div className="flex items-center justify-between">
+      <div className="flex items-center justify-between gap-3 flex-wrap">
         <div>
-          <h1 className="text-xl font-bold text-text-primary tracking-tight">Cost Dashboard</h1>
-          <p className="text-[11px] text-text-muted mt-0.5">Real-time Azure cost analytics &bull; Auto-refreshes</p>
+          <h1 className="text-lg sm:text-xl font-bold text-text-primary tracking-tight">Cost dashboard</h1>
+          <p className="text-[11px] text-text-muted mt-0.5">Live Azure cost analytics, refreshed every 2 minutes</p>
         </div>
-        <button
-          onClick={() => fetchData(true)}
-          disabled={refreshing}
-          className="flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-border text-xs text-text-secondary hover:bg-surface-2 hover:text-text-primary transition disabled:opacity-50"
-        >
-          <RefreshCw size={12} className={refreshing ? 'animate-spin' : ''} />
+        <Button variant="secondary" size="md" icon={RefreshCw} loading={refreshing} onClick={refresh}>
           Refresh
-        </button>
+        </Button>
       </div>
 
-      {/* KPIs */}
-      <div className="grid grid-cols-2 xl:grid-cols-4 gap-3 xl:gap-4">
-        <KPICard title="Weekly Spend" value={fmt(kpis?.weekly_spend)} change={kpis?.change_pct} icon={IndianRupee} accent="bg-accent/15 text-accent" subtitle="Last 7 days" />
-        <KPICard title="Monthly Projection" value={fmt(kpis?.monthly_projection)} icon={TrendingUp} accent="bg-[#a78bfa]/15 text-[#a78bfa]" subtitle="Based on current rate" />
-        <KPICard title="Resources Tracked" value={kpis?.resources_tracked || 0} icon={Server} accent="bg-success/15 text-success" subtitle="Active resources" />
-        <KPICard title="Potential Savings" value={fmt(kpis?.potential_savings)} icon={PiggyBank} accent="bg-warning/15 text-warning" subtitle="Monthly estimate" />
+      {/* Mixed-currency / partial-data honesty banners */}
+      {kpis?.currency_warning && (
+        <div role="status" className="flex items-start gap-2.5 bg-danger/10 border border-danger/25 rounded-[var(--radius-md)] px-4 py-3">
+          <AlertCircle size={14} className="text-danger shrink-0 mt-0.5" aria-hidden />
+          <p className="text-xs text-danger leading-relaxed">{kpis.currency_warning}</p>
+        </div>
+      )}
+      {kpis?.data_incomplete && (
+        <div role="status" className="flex items-start gap-2.5 bg-warning/10 border border-warning/25 rounded-[var(--radius-md)] px-4 py-3">
+          <AlertCircle size={14} className="text-warning shrink-0 mt-0.5" aria-hidden />
+          <p className="text-xs text-warning leading-relaxed">
+            One or more subscriptions failed to respond — totals below may undercount actual spend.
+          </p>
+        </div>
+      )}
+
+      {/* Stale-data banner: the backend serves cached data when Azure fails */}
+      {data.stale && (
+        <div role="status" className="flex items-start gap-2.5 bg-warning/10 border border-warning/25 rounded-[var(--radius-md)] px-4 py-3">
+          <History size={14} className="text-warning shrink-0 mt-0.5" aria-hidden />
+          <p className="text-xs text-warning leading-relaxed">
+            Showing cached data — the live refresh failed. {data.note}
+          </p>
+        </div>
+      )}
+
+      {/* KPI row of stat tiles */}
+      <div className="grid grid-cols-1 min-[480px]:grid-cols-2 xl:grid-cols-4 gap-3 xl:gap-4">
+        <StatTile title="Weekly spend" value={fmt(kpis?.weekly_spend)} change={kpis?.change_pct} icon={IndianRupee} accent="bg-accent/15 text-accent" subtitle="Last 7 days" />
+        <StatTile title="Monthly projection" value={fmt(kpis?.monthly_projection)} icon={TrendingUp} accent="bg-info/15 text-info" subtitle="At the current run rate" />
+        <StatTile title="Resources tracked" value={kpis?.resources_tracked || 0} icon={Server} accent="bg-success/15 text-success" subtitle="With spend this week" />
+        <StatTile title="Potential savings" value={fmt(kpis?.potential_savings)} icon={PiggyBank} accent="bg-warning/15 text-warning" subtitle={kpis?.potential_savings_basis || 'Heuristic estimate'} />
       </div>
 
-      {/* Row 1: Area Trend + Donut */}
+      {/* Row 1: trend + service split */}
       <div className="grid grid-cols-1 xl:grid-cols-3 gap-4">
-        <ChartPanel title="Daily Cost Trend" className="xl:col-span-2">
-          {trendOption ? (
-            <ReactECharts option={trendOption} style={{ height: 280 }} opts={{ renderer: 'canvas' }} />
-          ) : (
-            <div className="h-[280px] flex items-center justify-center text-text-muted text-xs">No trend data</div>
-          )}
+        <ChartPanel title="Daily cost trend" className="xl:col-span-2">
+          {trendOption
+            ? <ReactECharts option={trendOption} style={{ height: 280 }} opts={{ renderer: 'canvas' }} />
+            : <NoData />}
         </ChartPanel>
 
-        <ChartPanel title="Cost Distribution">
-          {pieOption ? (
-            <ReactECharts option={pieOption} style={{ height: 280 }} opts={{ renderer: 'canvas' }} />
-          ) : (
-            <div className="h-[280px] flex items-center justify-center text-text-muted text-xs">No data</div>
-          )}
+        <ChartPanel title="Cost by service · 7 days">
+          {data.by_environment?.length
+            ? <SegmentedBar items={data.by_environment} />
+            : <NoData height={160} />}
         </ChartPanel>
       </div>
 
-      {/* Row 2: Bar + Gauge + Comparison Table */}
+      {/* Row 2: ranked bars + meter + week-over-week table */}
       <div className="grid grid-cols-1 xl:grid-cols-12 gap-4">
-        {/* Horizontal bar chart */}
-        <ChartPanel title="Top Resources by Cost" className="xl:col-span-5">
-          {barOption ? (
-            <ReactECharts option={barOption} style={{ height: 320 }} opts={{ renderer: 'canvas' }} />
-          ) : (
-            <div className="h-[320px] flex items-center justify-center text-text-muted text-xs">No data</div>
-          )}
+        <ChartPanel title="Top resources by cost" className="xl:col-span-5">
+          {barOption
+            ? <ReactECharts option={barOption} style={{ height: 320 }} opts={{ renderer: 'canvas' }} />
+            : <NoData height={320} />}
         </ChartPanel>
 
-        {/* Gauge */}
-        <ChartPanel title="Savings Potential" className="xl:col-span-3">
-          {gaugeOption ? (
-            <ReactECharts option={gaugeOption} style={{ height: 220 }} opts={{ renderer: 'canvas' }} />
-          ) : (
-            <div className="h-[220px] flex items-center justify-center text-text-muted text-xs">No data</div>
-          )}
-          <div className="text-center mt-2">
-            <p className="text-xs text-text-muted">
-              {fmt(kpis?.potential_savings || 0)}/mo saveable
-            </p>
-            <p className="text-[10px] text-text-muted/60 mt-0.5">
-              of {fmt(kpis?.monthly_projection || 0)} projected
-            </p>
-          </div>
+        <ChartPanel title="Savings potential" className="xl:col-span-3">
+          <SavingsMeter savings={kpis?.potential_savings || 0} projection={kpis?.monthly_projection || 0} />
         </ChartPanel>
 
-        {/* Comparison table */}
-        <ChartPanel title="Week-over-Week" className="xl:col-span-4">
-          <div className="h-[320px] overflow-y-auto">
+        <ChartPanel title="Week-over-week change" className="xl:col-span-4">
+          <div className="h-[320px] overflow-y-auto -mx-1 px-1">
             {comparison?.length > 0 ? (
               <table className="w-full text-xs">
+                <caption className="sr-only">Per-resource cost comparison, this week versus last week</caption>
                 <thead className="sticky top-0 bg-surface-1 z-10">
                   <tr className="border-b border-border">
-                    <th className="text-left text-text-muted font-medium py-2 pr-2">Resource</th>
-                    <th className="text-right text-text-muted font-medium py-2 px-1">Current</th>
-                    <th className="text-right text-text-muted font-medium py-2 pl-1 w-14">Δ</th>
+                    <th scope="col" className="text-left text-text-muted font-medium py-2 pr-2">Resource</th>
+                    <th scope="col" className="text-right text-text-muted font-medium py-2 px-1">This week</th>
+                    <th scope="col" className="text-right text-text-muted font-medium py-2 pl-1 w-16">Change</th>
                   </tr>
                 </thead>
                 <tbody>
                   {comparison.slice(0, 15).map((row, i) => {
                     const ch = row.change_pct || 0
                     return (
-                      <tr key={i} className="border-b border-border-subtle/40 hover:bg-surface-2/30 transition-colors">
-                        <td className="py-1.5 pr-2 text-text-secondary truncate max-w-[100px]">{row.resource}</td>
-                        <td className="py-1.5 px-1 text-right text-text-primary font-medium">{fmt(row.this_week || 0)}</td>
-                        <td className="py-1.5 pl-1 text-right">
+                      <tr key={i} className="border-b border-border-subtle/40 hover:bg-surface-2/30 transition-colors duration-[var(--duration-fast)]">
+                        <td className="py-2 pr-2 text-text-secondary truncate max-w-[110px]" title={row.resource}>{row.resource}</td>
+                        <td className="py-2 px-1 text-right text-text-primary font-medium tnum">{fmt(row.this_week || 0)}</td>
+                        <td className="py-2 pl-1 text-right">
                           <span className={clsx(
-                            "font-semibold text-[11px]",
-                            ch > 5 ? "text-danger" : ch < -5 ? "text-success" : "text-text-muted"
+                            'font-semibold text-[11px] tnum',
+                            ch > 5 ? 'text-danger' : ch < -5 ? 'text-success' : 'text-text-muted',
                           )}>
                             {ch > 0 ? '+' : ''}{ch.toFixed(0)}%
                           </span>
@@ -437,7 +484,7 @@ export default function Dashboard() {
                 </tbody>
               </table>
             ) : (
-              <div className="h-full flex items-center justify-center text-text-muted text-xs">No comparison data</div>
+              <NoData height={300} />
             )}
           </div>
         </ChartPanel>

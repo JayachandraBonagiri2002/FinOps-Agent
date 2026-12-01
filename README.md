@@ -105,10 +105,10 @@ AZURE_SUBSCRIPTION_IDS=sub1-id,sub2-id,sub3-id
 ### Run
 
 ```bash
-streamlit run app.py
+start.bat
 ```
 
-Open [http://localhost:8501](http://localhost:8501) in your browser.
+Open [http://localhost:5173](http://localhost:5173) in your browser (API docs at http://localhost:8000/docs).
 
 ---
 
@@ -180,27 +180,64 @@ Full transparency into agent decision-making:
 
 ```
 FinOps-Agent/
-├── app.py                  # Streamlit UI (4 tabs: Chat, Dashboard, Approvals, Trace)
+├── backend/
+│   └── api.py              # FastAPI backend (chat, scan, approvals, dashboard, trace)
+├── frontend/               # React + Vite UI (Chat, Dashboard, Approvals)
+│   └── src/components/     # ChatPanel, Dashboard, Approvals, Sidebar
 ├── orchestrator.py         # Agent orchestration with system prompt
-├── requirements.txt        # Python dependencies
-├── .env.example            # Environment variables template
-├── .streamlit/
-│   └── config.toml         # Streamlit theme configuration
 ├── tools/
 │   ├── definitions.py      # OpenAI function calling tool schemas
 │   ├── executor.py         # Tool execution router (demo/live mode)
-│   └── azure_live.py       # Live Azure SDK integration
+│   └── azure_live.py       # Live Azure SDK integration + server-side safety policy
 ├── utils/
-│   └── llm_client.py       # OpenAI client with retry logic
-├── agents/
-│   ├── monitor_agent.py    # Cost monitoring agent
-│   ├── diagnosis_agent.py  # Root cause diagnosis agent
-│   ├── action_agent.py     # Remediation action agent
-│   └── reporting_agent.py  # Report generation agent
-└── data/
-    ├── azure_cost_export.csv   # Sample cost data (demo mode)
-    └── azure_cost_history.csv  # Historical cost data (demo mode)
+│   ├── llm_client.py       # OpenAI client with retry logic
+│   └── store.py            # SQLite persistence: approvals, actions, audit log
+├── finops.db               # Local state (auto-created, gitignored)
+├── requirements.txt        # Python dependencies
+├── .env.example            # Environment variables template
+└── start.bat               # Starts backend (127.0.0.1:8000) + frontend (5173)
 ```
+
+### Safety model (enforced server-side, not by the LLM)
+
+- Destructive actions (`delete_disk`, `delete_resource`, `snapshot_and_delete`, `deallocate_vm`, `resize_vm`) and **all RBAC role grants** are always queued for human approval — the server enforces this regardless of what the model passes.
+- Approvals are resolved by stable ID with the exact resource ID captured at queue time; double-approval is blocked.
+- `delete_disk` refuses to delete a disk that is still attached.
+- Ambiguous resource names (same name in multiple subscriptions) are rejected with a disambiguation list instead of acting on the first match.
+- All approvals, executed actions, and an audit log persist in `finops.db` across restarts.
+- Optional API auth: set `FINOPS_API_KEY` in `.env` to require an `X-API-Key` header on all API calls.
+
+### Security hardening (Dec 2026)
+
+- **Token encryption at rest:** Entra session token caches in `finops.db` are
+  encrypted with Windows DPAPI, keyed to the Windows account running the
+  backend. **Runbook:** changing that service account (or restoring the DB on
+  another machine) makes old sessions undecryptable — users simply re-login.
+  Detection signal: a spike of `dpapi_decrypt_failed` events in `logs/finops.log`;
+  recovery: none needed (sessions self-expire), or delete `auth_sessions` rows.
+- **Rate limits (per signed-in user, in-process):** chat 30/min, full scan
+  3 per 5 min, approval actions 15/min, dashboard 60/min, everything else
+  120/min. 429 responses carry `Retry-After`. Limits reset on restart
+  (single-node design). `rate_limit_exceeded` log events carry user + path.
+- **CSRF:** cookie-authenticated POST/PUT/DELETE requests require the
+  `X-Requested-With: finops-ui` header (the UI sends it automatically);
+  `X-API-Key` scripted clients are unaffected. Session cookie can be marked
+  Secure via `FINOPS_COOKIE_SECURE=1` once the app is behind HTTPS.
+- **Security headers** (nosniff, DENY framing, CSP on SPA pages,
+  `Cache-Control: no-store` on API responses) are set on every response.
+- **Prompt-injection detection:** tool results containing instruction-like
+  text are flagged to the model and logged as `injection_flagged`.
+
+### Token usage tracking (admin)
+
+Admins listed in `FINOPS_ADMIN_UPNS` (`.env`, comma-separated UPNs) get a
+**Usage** page showing each user's overall LLM token consumption
+("jay@… — 100.2k tokens", with a "since" date). Totals only — no per-task
+breakdown; cost analysis stays in Azure AI Foundry. Served by
+`GET /api/usage/tokens` (server-side admin check, 403 otherwise; open in
+legacy single-user CLI mode). Counters accumulate in the `token_usage` table
+of `finops.db` (kept in backups); failed writes log `token_usage_write_failed`
+and never affect the chat.
 
 ---
 
